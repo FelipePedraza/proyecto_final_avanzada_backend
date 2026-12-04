@@ -2,6 +2,7 @@ package co.edu.uniquindio.application.services.impl;
 
 import co.edu.uniquindio.application.dtos.EmailDTO;
 import co.edu.uniquindio.application.dtos.usuario.*;
+import co.edu.uniquindio.application.exceptions.CuentaBloqueadaException;
 import co.edu.uniquindio.application.exceptions.NoFoundException;
 import co.edu.uniquindio.application.exceptions.ValidationException;
 import co.edu.uniquindio.application.models.entitys.ContrasenaCodigoReinicio;
@@ -14,7 +15,9 @@ import co.edu.uniquindio.application.services.AuthServicio;
 import co.edu.uniquindio.application.services.EmailServicio;
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.Jws;
+import io.micrometer.core.instrument.MeterRegistry;
 import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -36,30 +39,57 @@ public class AuthServicioImpl implements AuthServicio {
     private final PasswordEncoder passwordEncoder;
     private final ContrasenaCodigoReinicioRepositorio contrasenaCodigoReinicioRepositorio;
     private final EmailServicio emailServicio;
+    private final MeterRegistry meterRegistry;
+
+    @Value("${auth.login.max-intentos}")
+    private int maxIntentos;
+
+    @Value("${auth.login.tiempo-bloqueo-minutos}")
+    private int tiempoBloqueoMinutos;
 
     @Override
     public TokenDTO login(LoginDTO loginDTO) throws Exception {
         Optional<Usuario> optionalUsuario = usuarioRepositorio.findByEmail(loginDTO.email());
 
         if(optionalUsuario.isEmpty()){
-            // Lanzar BadCredentialsException para que Spring Security lo traduzca a 401 cuando corresponda
+            meterRegistry.counter("auth.login.fallido").increment();
             throw new BadCredentialsException("Credenciales inválidas");
         }
 
         Usuario usuario = optionalUsuario.get();
 
         if(usuario.getEstado().equals(Estado.ELIMINADO)){
-            throw new NoFoundException("Usuario no encontrado");
-        }
-
-        // Verificar si la contraseña es correcta usando el PasswordEncoder
-        if(!passwordEncoder.matches(loginDTO.contrasena(), usuario.getContrasena())){
+            meterRegistry.counter("auth.login.fallido").increment();
             throw new BadCredentialsException("Credenciales inválidas");
         }
+
+        if (usuario.getBloqueadoHasta() != null) {
+            if (LocalDateTime.now().isBefore(usuario.getBloqueadoHasta())) {
+                meterRegistry.counter("auth.login.bloqueado").increment();
+                throw new CuentaBloqueadaException("Demasiados intentos fallidos. Intente de nuevo más tarde.");
+            }
+            usuario.setBloqueadoHasta(null);
+            usuario.setIntentosFallidos(0);
+        }
+
+        if(!passwordEncoder.matches(loginDTO.contrasena(), usuario.getContrasena())){
+            meterRegistry.counter("auth.login.fallido").increment();
+            usuario.setIntentosFallidos(usuario.getIntentosFallidos() + 1);
+            if (usuario.getIntentosFallidos() >= maxIntentos) {
+                usuario.setBloqueadoHasta(LocalDateTime.now().plusMinutes(tiempoBloqueoMinutos));
+            }
+            usuarioRepositorio.save(usuario);
+            throw new BadCredentialsException("Credenciales inválidas");
+        }
+
+        usuario.setIntentosFallidos(0);
+        usuario.setBloqueadoHasta(null);
+        usuarioRepositorio.save(usuario);
 
         Map<String, String> claims = crearReclamos(usuario);
         String token = jwtUtils.generarToken(usuario.getId(), claims);
         String refreshToken = jwtUtils.generarRefreshToken(usuario.getId(), claims);
+        meterRegistry.counter("auth.login.exitoso").increment();
         return new TokenDTO(token, refreshToken);
     }
 
@@ -99,7 +129,6 @@ public class AuthServicioImpl implements AuthServicio {
     @Override
     public void solicitarRecuperacion(OlvidoContrasenaDTO olvidoContrasenaDTO) throws Exception {
 
-        // Buscar usuario por email
         Optional<Usuario> optionalUsuario = usuarioRepositorio.findByEmail(olvidoContrasenaDTO.email());
 
         if (optionalUsuario.isEmpty()) {
@@ -108,27 +137,22 @@ public class AuthServicioImpl implements AuthServicio {
 
         Usuario usuario = optionalUsuario.get();
 
-        // Validar que el usuario esté activo
         if (usuario.getEstado() == Estado.ELIMINADO) {
             throw new ValidationException("El usuario no está activo");
         }
 
-        // Generar código de 6 dígitos aleatorio
         String codigo = generarCodigoRecuperacion();
 
-        // Buscar si ya existe un código para este usuario
         Optional<ContrasenaCodigoReinicio> codigoExistente =
                 contrasenaCodigoReinicioRepositorio.findByUsuario_Email(olvidoContrasenaDTO.email());
 
         ContrasenaCodigoReinicio contrasenaCodigoReinicio;
 
         if (codigoExistente.isPresent()) {
-            // Actualizar código existente
             contrasenaCodigoReinicio = codigoExistente.get();
             contrasenaCodigoReinicio.setCodigo(codigo);
             contrasenaCodigoReinicio.setCreadoEn(LocalDateTime.now());
         } else {
-            // Crear nuevo registro
             contrasenaCodigoReinicio = ContrasenaCodigoReinicio.builder()
                     .codigo(codigo)
                     .creadoEn(LocalDateTime.now())
@@ -136,13 +160,9 @@ public class AuthServicioImpl implements AuthServicio {
                     .build();
         }
 
-        // Guardar código en la base de datos
         contrasenaCodigoReinicioRepositorio.save(contrasenaCodigoReinicio);
-
-        // Enviar codigo al correo
         enviarEmailCodigo(codigo, usuario);
-
-
+        meterRegistry.counter("auth.recuperacion.solicitada").increment();
     }
 
     @Override
@@ -166,6 +186,8 @@ public class AuthServicioImpl implements AuthServicio {
 
         Usuario usuario = contrasenaCodigoReinicioActualizado.getUsuario();
         usuario.setContrasena(passwordEncoder.encode(reinicioContrasenaDTO.nuevaContrasena()));
+        usuario.setIntentosFallidos(0);
+        usuario.setBloqueadoHasta(null);
         usuarioRepositorio.save(usuario);
 
     }
@@ -178,17 +200,11 @@ public class AuthServicioImpl implements AuthServicio {
         );
     }
 
-    /**
-     * Genera un código aleatorio de 6 dígitos para recuperación de contraseña
-     */
     private String generarCodigoRecuperacion() {
         int codigo = (int) (Math.random() * 900000) + 100000;
         return String.valueOf(codigo);
     }
 
-    /**
-     * Enviar correo con el codigo
-     */
     private void enviarEmailCodigo(String codigo, Usuario usuario) {
 
         String asunto = "Código de recuperación de contraseña - ViviGo";
